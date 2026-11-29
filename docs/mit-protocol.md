@@ -50,11 +50,11 @@ value on disable. On firmware without parameter access it logs a warning and run
 RS02 firmware <= 0.2.2.11 maps position to ±12.5 rad instead of ±12.57; the SDK assumes the
 newer range, so check J2/J3 firmware during bring-up.
 
-## Private protocol
+## Motors must be in MIT mode
 
-New RobStride motors ship on the private 29-bit protocol. Switching to MIT is a one-time
-factory step (`tools/engineering/switch_protocol.py`, then a power cycle). A motor
-still on the private protocol does not answer the SDK.
+The motors must already be in MIT mode; the SDK never switches protocols, and `scan` finds only
+motors in MIT mode. A new motor that ships in RobStride's own protocol has to be switched to MIT
+outside this SDK, for example with RobStride's Motor Studio.
 
 Sources: RobStride RS00/RS02 manuals 260713 and RS10P manual 260907, section 6; makermods-robotics/lerobot@5ce2fe41a
 `motors/robstride`; MakerModsLab `maker_fault_diagnostics.py`, `maker_gripper_hold.py`.

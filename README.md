@@ -233,7 +233,8 @@ More: [docs/safety.md](docs/safety.md).
 | wrist_roll | 6 | RS00 | -153.2 .. 152.0 |
 | gripper | 7 | RS00 | -96.0 .. -2.5 (closes toward 0) |
 
-RobStride motors on the MIT protocol, classic CAN at 1 Mbit/s, host ID 0xFD.
+RobStride motors on the MIT protocol, classic CAN at 1 Mbit/s, host ID 0xFD. The motors must already be in
+MIT mode; `scan` finds only motors in MIT mode (see [docs/motor-replacement.md](docs/motor-replacement.md)).
 
 The Maker Arm v2 has RobStride 10P motors on J2/J3. Its profile is `maker_arm_v2`: pass
 `--config maker_arm_v2`, or set `profile: maker_arm_v2` on the arm in the rig file. v1 is the default.
