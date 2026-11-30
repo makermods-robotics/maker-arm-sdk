@@ -100,6 +100,35 @@ away from rest; otherwise it keeps holding at full gains (docs/safety.md).
 | `zero` | Make the current pose the zero. Stored in the motors. |
 | `set-id` | Change one motor's CAN ID, motor de-energized: `set-id --from 7 --to 8`, and back with `set-id --from 8 --to 7 --replacing gripper` (a joint's ID in the profile only goes to a motor named as that joint's replacement). Refused if the motor reports torque on, holds torque or moves, or if the new ID answers. |
 
+## Maker Arm Pro
+
+The Maker Arm Pro is the Maker Arm with RobStride 10P motors on J2/J3 instead of RS02. Everything else, the
+commands and the Python API, is the same; only the profile differs. **Select `maker_arm_pro` on a Pro**: the
+default profile decodes J2/J3 with RS02 ranges, so every torque it reads or commands there (gravity
+feed-forward included) would be off by a factor of 2.5.
+
+Once in the rig file, so every command and `Rig.load()` use it:
+
+```yaml
+arms:
+  left: {backend: gs_usb, port: "gs_usb:<serial>", profile: maker_arm_pro}
+```
+
+or per command, and in Python without a rig file:
+
+```bash
+maker-arm scan --config maker_arm_pro
+maker-arm zero --all --config maker_arm_pro
+```
+
+```python
+from maker_arm import Arm
+arm = Arm.from_yaml("maker_arm_pro", backend="gs_usb", port="gs_usb:<serial>")
+```
+
+`--config` and `profile:` take a shipped profile's name or a YAML path; `maker-arm doctor` lists the shipped
+profiles.
+
 ## Python
 
 ```python
@@ -239,20 +268,25 @@ More: [docs/safety.md](docs/safety.md).
 
 ## Hardware
 
-| Joint | Motor ID | Model | Limits (deg) |
+| Joint | Motor ID | Model (Maker Arm / Pro) | Limits (deg) |
 |---|---|---|---|
 | shoulder_pan | 1 | RS00 | -158.2 .. 156.1 |
-| shoulder_lift | 2 | RS02 | -175.3 .. -3.2 |
-| elbow_flex | 3 | RS02 | 2.8 .. 236.1 |
+| shoulder_lift | 2 | RS02 / RS10P | -175.3 .. -3.2 |
+| elbow_flex | 3 | RS02 / RS10P | 2.8 .. 236.1 |
 | wrist_flex | 4 | RS00 | -65.2 .. 104.0 |
 | wrist_yaw | 5 | RS00 | -97.6 .. 78.0 |
 | wrist_roll | 6 | RS00 | -153.2 .. 152.0 |
 | gripper | 7 | RS00 | -96.0 .. -2.5 (closes toward 0) |
 
-RobStride motors on the MIT protocol, classic CAN at 1 Mbit/s, host ID 0xFD.
+RobStride motors on the MIT protocol, classic CAN at 1 Mbit/s, host ID 0xFD. The motors must already be in
+MIT mode; `scan` finds only motors in MIT mode (see [docs/motor-replacement.md](docs/motor-replacement.md)).
+
+The Maker Arm Pro has RobStride 10P motors on J2/J3 and its own profile, `maker_arm_pro`; see
+[Maker Arm Pro](#maker-arm-pro). The Maker Arm's profile (`maker_arm_v1`) stays the default.
 
 Zero pose: folded against the base, gripper fully closed. The arm's limits, gains and tool point are in
-[`maker_arm/profiles/maker_arm_v1.yaml`](maker_arm/profiles/maker_arm_v1.yaml). The tool point comes from the Dream IK spec;
+[`maker_arm/profiles/maker_arm_v1.yaml`](maker_arm/profiles/maker_arm_v1.yaml) and
+[`maker_arm_pro.yaml`](maker_arm/profiles/maker_arm_pro.yaml). The tool point comes from the Dream IK spec;
 check it on your arm before relying on Cartesian moves. Wire protocol: [docs/mit-protocol.md](docs/mit-protocol.md). Replacing a motor: [docs/motor-replacement.md](docs/motor-replacement.md).
 
 ## Development

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Maker Arm Pro: the `RS10P` motor model (MIT ranges from RobStride's RS10P manual: ±12.57 rad, ±13 rad/s,
+  ±42 N·m) and the `maker_arm_pro` profile, the Maker Arm with RS10P on J2/J3. Shipped profiles can be chosen by
+  name (`--config maker_arm_pro`, `profile: maker_arm_pro` in the rig file, `Arm.from_yaml("maker_arm_pro", ...)`);
+  `maker-arm doctor` lists them. `maker_arm_v1` stays the default. Tested on a Maker Arm Pro (RS00 firmware
+  0.0.3.36, RS10P 0.10.0.4).
+- Parameter replies a motor sends to the host ID without its motor ID (the Maker Arm Pro motors do) are taken only as the answer
+  to the read in flight, one read per bus at a time; one was misread as a fault report from motor 5.
+- MIT only: `tools/engineering/switch_protocol.py` and every other use of RobStride's own protocol are removed. A motor
+  that ships in RobStride's protocol is switched to MIT with RobStride's Motor Studio before it joins an arm.
 - `enable()` refuses an arm another program holds on firmware that cannot report torque state: a motor that reads
   more than 0.1 N*m of torque counts as energized, so the neutral preload never lets a held arm fall. `rest` and
   `attach()` take such an arm over as before.
