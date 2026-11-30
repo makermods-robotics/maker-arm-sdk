@@ -15,19 +15,41 @@ from typing import Callable, Optional, Sequence
 
 import numpy as np
 
-from . import gravity, kinematics, trajectory_ik
+from . import _planner, gravity, kinematics, realtime, trajectory_ik
 from ._product import CLI_NAME
 from .config import ArmConfig, JointConfig, check_gains
-from .errors import ArmError, ConnectError, FaultLatched, ParamTimeout, StateError
+from .errors import (ArmError, ConnectError, FaultLatched, HeldByAnotherProgram, ParamTimeout, RouteUnverified,
+                     StateError)
 from .gripper import GripperHold
 from .motor import ID_RANGE, Motor, route
 from .transport.base import CanBackend, create_backend
 
 log = logging.getLogger(__package__)
-# move_ee: how far the planned path may end from the goal (m, rad).
-EE_POSITION_TOL = 1e-3
-EE_ANGLE_TOL = math.radians(0.5)
-EE_MIN_SECONDS = 0.25   # shortest path
+# move_ee: how far the planned path may end from the goal (m, rad), and its shortest duration (s).
+EE_POSITION_TOL = _planner.EE_POSITION_TOL
+EE_ANGLE_TOL = _planner.EE_ANGLE_TOL
+EE_MIN_SECONDS = _planner.EE_MIN_SECONDS
+# A late control tick advances the commands by the time that really passed, up to this many periods, so speed
+# limits hold in real time when the computer cannot keep the profile's rate.
+MAX_TICK_PERIODS = 4
+# Rest: near the supported rest pose the return presses the weight-carrying joints toward it by at most REST_PRESS
+# and at most REST_PRESS_NM of proportional effort (offset * kp). Before torque off, stop() stops the control loop and
+# checks one fresh reading per returned joint: answered within REST_FRESH_S and no further from rest than when the
+# return was verified (or than rest_arrived), give or take REST_RECHECK; otherwise the loop restarts and the arm holds.
+REST_PRESS = math.radians(3.0)
+REST_PRESS_NM = 1.75
+REST_FRESH_S = 0.05
+REST_RECHECK = math.radians(1.0)
+HEIGHT_JOINT_M_PER_RAD = 0.02
+# A motor whose firmware cannot report torque state counts as energized when a fresh reading shows more torque than
+# this. A de-energized motor reads half a step of its torque code (-0.0034 / -0.0042 N*m measured); held by a program,
+# the joints that carry the arm's weight read 1-5 N*m, at hover and at rest alike.
+HELD_TORQUE_NM = 0.1        # a joint that moves the tool point up or down at least this much carries weight
+# Start-to-start spacing of the frames one tick sends: about one command and its reply on a 1 Mbit/s bus. A send
+# that itself takes longer (a slow USB round trip) needs no extra wait.
+FRAME_SPACING_S = 200e-6
+LOOP_RATE_WINDOW_S = 1.0   # loop_rate_hz is measured over this window
+SLOW_LOOP_SHARE = 0.9      # below this share of control_rate_hz for two windows: warn once per session
 
 
 class ArmState(Enum):
@@ -45,11 +67,25 @@ def _finite(x: float) -> Optional[float]:
 ExtraTorque = Callable[[list[float], list[float]], Sequence[float]]
 
 
+class _MotionStop:
+    """``is_set()`` for move_ee's planning: the caller's cancel, or the motion superseded."""
+
+    def __init__(self, arm: "Arm", token: int, cancel: Optional[threading.Event]):
+        self.arm, self.token, self.cancel = arm, token, cancel
+
+    def superseded(self) -> bool:
+        return self.arm._motion != self.token
+
+    def is_set(self) -> bool:
+        return self.superseded() or (self.cancel is not None and self.cancel.is_set())
+
+
 class Arm:
     REPLY_TIMEOUT = 0.05   # s, per request
     REPLY_ATTEMPTS = 3
     PARAM_TIMEOUT = 0.12   # s, typed parameter replies
     FLOAT_KD = 0.1         # damping used by float_mode()
+    PLAN_IN_HELPER = True  # move_ee solves its path in a helper process (_planner.py); False: in this process
 
     def __init__(self, config: ArmConfig, backend: CanBackend):
         config._validate()
@@ -72,6 +108,10 @@ class Arm:
         self._speed: Optional[float] = None   # move_to() speed cap, cleared by the next target
         self._stuck_anchor: list[tuple[float, float]] = [(0.0, 0.0)] * n
         self._returning = False               # a return to rest owns the targets
+        # Motion ownership: bumped by every new target, stop, estop, disable, fault, return to rest and new
+        # session. A move_ee commits its rows only while the value it took is still current.
+        self._motion = 0
+        self._unverified: dict[int, str] = {}   # joint index -> why its id no longer surely reaches its motor
         self._released: set[int] = set()      # disabled after a fault (release_on_fault)
         self._faulted: set[int] = set()       # frozen at the fault pose
         self._watchdog_restore: dict[int, object] = {}
@@ -79,12 +119,17 @@ class Arm:
         self._hold_out: dict[int, tuple[int, float, float, float]] = {}   # seq, position, kp, kd
         self._release_sent: dict[int, float] = {}
         self._poll_sent: dict[int, float] = {}
-        self._polling_since = 0.0             # when the control loop took over status polling
         self._gravity = None
         self._extra_torque: Optional[ExtraTorque] = None   # float_mode(extra_torque=...)
         self._floating = False                # float_mode() until set_gains() or a fault
         self._chain: Optional[tuple[tuple, kinematics.Chain]] = None   # (profile key, chain)
         self._tick_count = 0
+        self.loop_rate_hz: Optional[float] = None   # measured control-loop rate, None until measured
+        self._rate_window = (0.0, 0)                # (start, tick count at start)
+        self._slow_windows = 0
+        # Per motor, when the oldest command (status query) still unanswered went out; None: nothing outstanding.
+        self._awaiting: list[Optional[float]] = [None] * n
+        self._awaiting_status: list[Optional[float]] = [None] * n
         self._running = False
         self._loop_thread: Optional[threading.Thread] = None
         self.fault_reason: Optional[str] = None
@@ -301,7 +346,9 @@ class Arm:
                 "fault": m.fault_latched or (st.text if st is not None and st.has_fault else None),
                 "feedback_age": _finite(m.feedback_age),
             }
-        return {"state": self._state.value, "fault_reason": self.fault_reason, "joints": joints}
+        rate = self.loop_rate_hz
+        return {"state": self._state.value, "fault_reason": self.fault_reason,
+                "loop_rate_hz": None if rate is None else round(rate, 1), "joints": joints}
 
     # ── gripper (the joint named "gripper") ──
     def _gripper_range(self) -> tuple[int, float, float]:
@@ -353,20 +400,32 @@ class Arm:
                                        "clear_faults() before enabling")
             # Fresh fault status and position from every motor; cached values never authorize torque.
             self._check_motors()
+            self._refuse_unverified_routes()
             # A motor already holding (another session, `--then stay`) would lose its torque to the
             # neutral preload, and a failed enable releases every motor: refuse before any frame.
             holding = [f"{m.motor_id} ({j.label})" for m, j in zip(self.motors, self.config.joints)
                        if m.feedback is not None and m.feedback.enabled]
             if holding:
-                raise ConnectError(f"motors {', '.join(holding)} already have torque on; nothing was sent to "
-                                   f"them. Take the arm over with attach() ('{CLI_NAME} rest' brings it down "
-                                   "and releases it)")
+                raise HeldByAnotherProgram(f"motors {', '.join(holding)} already have torque on; nothing was sent "
+                                           f"to them. Take the arm over with attach() ('{CLI_NAME} rest' brings it "
+                                           "down and releases it)")
+            # Old firmware reports no torque state, but a motor that is producing torque is energized: another
+            # program holds the arm, and the neutral preload below would let it fall.
+            loaded = [f"{m.motor_id} ({j.label}: {m.feedback.torque:+.2f} N*m)"
+                      for m, j in zip(self.motors, self.config.joints)
+                      if m.feedback is not None and m.feedback.enabled is None
+                      and abs(m.feedback.torque) > HELD_TORQUE_NM]
+            if loaded:
+                raise HeldByAnotherProgram(
+                    f"motors {', '.join(loaded)} are producing torque, and their firmware does not report torque "
+                    "state: another program is probably holding the arm. Nothing was sent to them. Take the arm over "
+                    f"with attach() ('{CLI_NAME} rest' brings it down and releases it)")
             pos = self.get_joint_positions()
             self._check_start(pos, range(self.config.n_joints))
             self._gravity = self._make_gravity()
             self._arm_watchdogs()
             self._start_targets(pos, speed)
-            self.rest_pose = list(pos)
+            self.rest_pose = self._rest_target(pos)
             try:
                 for i, m in enumerate(self.motors):
                     abort_if_cancelled()
@@ -427,6 +486,7 @@ class Arm:
                     raise ConnectError(f"motor {m.motor_id} has a latched fault ({m.fault_latched}); "
                                        "refusing to attach")
             self._check_motors()
+            self._refuse_unverified_routes()
             torque = [m.feedback.enabled for m in self.motors]
             if not any(t is not False for t in torque):
                 raise ConnectError("no motor reports torque on: nothing to attach to; use enable()")
@@ -497,6 +557,7 @@ class Arm:
             self._synced = [False] * self.config.n_joints
             self._targets_received = False
             self._returning = False
+            self._motion += 1
             self._speed = speed
             self._stuck_anchor = [(p, now) for p in pos]
         self._hold = {i: GripperHold(j.hold_torque_nm, (j.lo, j.hi), j.closing_direction)
@@ -513,7 +574,12 @@ class Arm:
         # Each motor's next status poll is due from its last status reply, so a slow enable
         # cannot leave a reply older than the status deadline.
         self._poll_sent = {m.motor_id: now - min(m.status_age, now) for m in self.motors}
-        self._polling_since = now
+        # enable()/attach() asked every motor already; the loop's first frames follow at once.
+        self._awaiting = [now] * len(self.motors)
+        self._awaiting_status = [None] * len(self.motors)
+        self.loop_rate_hz = None
+        self._rate_window = (now, self._tick_count)
+        self._slow_windows = 0
         self._state = ArmState.ENABLED
         if start_loop:
             self._running = True
@@ -651,6 +717,7 @@ class Arm:
         with self._lifecycle:
             if self._state is ArmState.DISCONNECTED:
                 return
+            self._end_motion()
             self._stop_loop()
             self._release_all()
             self._released.clear()
@@ -662,6 +729,7 @@ class Arm:
     def estop(self) -> None:
         """Callable from any state and thread: torque off now (the arm will drop)."""
         log.warning("e-stop: releasing torque on all motors")
+        self._end_motion()
         with self._enable_gate:
             self._generation += 1
             self._running = False
@@ -673,23 +741,126 @@ class Arm:
     def stop(self) -> bool:
         """Return to the rest pose, then release torque only if the return was verified.
 
-        An arm without brakes must never be released away from rest. If the return cannot be verified the arm keeps holding its
-        current pose and False is returned; the caller decides when to disable().
+        An arm without brakes must never be released away from rest. After a verified return the control loop
+        stops and each returned joint is read once more; torque goes off only if every reading is fresh and no
+        joint moved away from rest since the return was verified. Otherwise, and on any other way out (an exception, a
+        second Ctrl-C), the arm keeps holding its measured pose at full gains with the control loop running and
+        False is returned; the caller decides when to disable().
         """
         with self._lifecycle:
             if self._state not in (ArmState.ENABLED, ArmState.FAULT):
                 return True
+            released = False
             try:
-                verified = self._return_to_rest()
+                include = self._returned_joints()
+                if include is None:
+                    return False
+                if not self._return_to_rest():
+                    return False
+                released = self._release_if_still(include, self.rest_pose)
+                return released
             except Exception:
                 log.exception("return to rest failed")
-                verified = False
-            if verified:
-                self.disable()
-                return True
-            self._returning = False
-            self.hold_current_position()
+                return False
+            finally:
+                self._returning = False
+                if not released and self._state in (ArmState.ENABLED, ArmState.FAULT):
+                    if not self._running:
+                        self._start_loop()
+                    self.hold_current_position()
+
+    def _returned_joints(self) -> Optional[list[int]]:
+        """The joints the return brings back, or None when stop() must not release: none would be brought back,
+        or a joint that carries the arm's weight is left out and stands away from the supported rest pose."""
+        cfg = self.config
+        include = [i for i, j in enumerate(cfg.joints) if j.return_to_rest and i not in self._released]
+        if not include:
+            log.error("no joint returns to rest; the arm keeps holding")
+            return None
+        supported = self._supported_rest()
+        pos = self.get_joint_positions()
+        for i in self._weight_joints(supported):
+            if i not in include and (not math.isfinite(pos[i]) or abs(pos[i] - supported[i]) > cfg.rest_settle):
+                log.error("%s carries the arm's weight, is away from rest and does not return; the arm keeps holding",
+                          cfg.joints[i].label)
+                return None
+        return include
+
+    def _release_if_still(self, include: list[int], rest: list[float]) -> bool:
+        """Stop the loop, read every motor once (the holding frame the loop would send) and release torque only if
+        each returned joint answered within REST_FRESH_S and is no further from ``rest`` than when the return was
+        verified (or than rest_arrived), give or take REST_RECHECK: still converging toward rest is fine, moving
+        away from it is not."""
+        verified = self.get_joint_positions()
+        self._end_motion()
+        self._stop_loop()
+        if self._loop_thread is not None:
+            log.error("the control loop did not stop; the arm keeps holding")
             return False
+        sequences = [m.feedback_sequence for m in self.motors]
+        self._tick(1.0 / self.config.control_rate_hz)
+        deadline = time.monotonic() + REST_FRESH_S
+        while time.monotonic() < deadline and not self._measured_since(include, sequences):
+            time.sleep(0.001)
+        now = self.get_joint_positions()
+        problem = (f"state {self._state.name}" if self._state is not ArmState.ENABLED else
+                   "no fresh reply" if not (self._measured_since(include, sequences) and
+                                            all(self.motors[i].feedback_age <= REST_FRESH_S for i in include)) else
+                   next((f"{self.config.joints[i].label} is {math.degrees(abs(now[i] - rest[i])):.1f} deg from rest, "
+                         f"{math.degrees(abs(verified[i] - rest[i])):.1f} when verified"
+                         for i in include if not (math.isfinite(now[i]) and abs(now[i] - rest[i]) <= max(
+                             abs(verified[i] - rest[i]), self.config.rest_arrived) + REST_RECHECK)), None))
+        if problem:
+            log.error("after the verified return to rest: %s; the arm keeps holding", problem)
+            return False
+        self._release_all()
+        self._released.clear()
+        self._faulted.clear()
+        self._state = ArmState.CONNECTED
+        return True
+
+    def _start_loop(self) -> None:
+        self._running = True
+        self._loop_thread = threading.Thread(target=self._control_loop, args=(self._session,), daemon=True,
+                                             name=f"{CLI_NAME}-ctrl")
+        self._loop_thread.start()
+
+    def _supported_rest(self) -> list[float]:
+        """The profile's rest_pose, else zero, clipped into the soft limits."""
+        cfg = self.config
+        base = cfg.rest_pose or [0.0] * cfg.n_joints
+        return [min(j.hi - cfg.limit_margin, max(j.lo + cfg.limit_margin, v)) for j, v in zip(cfg.joints, base)]
+
+    def _weight_joints(self, supported: list[float]) -> list[int]:
+        """The joints that move the tool point up or down at the supported rest pose (they carry the arm's weight);
+        none without a URDF."""
+        try:
+            chain = self.chain
+        except ArmError:
+            return []
+        lift = chain.jacobian(supported[:chain.n])[2]
+        return [i for i in range(chain.n) if abs(lift[i]) >= HEIGHT_JOINT_M_PER_RAD]
+
+    def _rest_target(self, pos: list[float]) -> list[float]:
+        """The pose stop() returns to for an arm enabled at ``pos``: ``pos`` itself, except near the supported rest
+        pose with ``rest_window`` set: there each joint that carries the arm's weight is pressed toward it by at
+        most REST_PRESS and at most REST_PRESS_NM of proportional effort, inside the soft limits, so a return that
+        stops a little short cannot leave the arm, session after session, further from its support."""
+        cfg = self.config
+        if cfg.rest_window is None:
+            return list(pos)
+        supported = self._supported_rest()
+        carrying = [i for i in self._weight_joints(supported) if cfg.joints[i].return_to_rest and cfg.joints[i].kp > 0]
+        if not carrying or any(not math.isfinite(pos[i]) or abs(pos[i] - supported[i]) > cfg.rest_window
+                               for i in carrying):
+            return list(pos)
+        target = list(pos)
+        for i in carrying:
+            j = cfg.joints[i]
+            press = min(REST_PRESS, REST_PRESS_NM / j.kp)
+            moved = pos[i] + max(-press, min(press, supported[i] - pos[i]))
+            target[i] = min(j.hi - cfg.limit_margin, max(j.lo + cfg.limit_margin, moved))
+        return target
 
     # ── operator actions while torque is off ──
     def set_zero(self, indices: Optional[Sequence[int]] = None) -> None:
@@ -707,11 +878,18 @@ class Arm:
                 self._wrap[i] = 0.0
                 time.sleep(0.01)
 
-    def set_motor_id(self, old: int, new: int, timeout: float = 0.5) -> None:
+    def set_motor_id(self, old: int, new: int, timeout: float = 0.5, torque_off_confirmed: bool = False,
+                     replacing: Optional[str] = None) -> None:
         """Persistently change a motor's CAN ID from ``old`` to ``new`` while torque is off.
 
         Works connected or disconnected (the bus is opened for the call). Refuses if ``new``
-        already answers. A configured joint that had ``old`` is routed to ``new`` from then on
+        already answers, or if it belongs to a joint of the profile (even one that is offline) unless ``replacing``
+        names that joint and ``old`` is no joint's id: a motor replacing a joint, or one moved off its joint's id and
+        back. If afterwards both ids answer, the joints configured at ``old`` and ``new`` are marked unverified and enable()/attach()
+        refuse this Arm (scan the bus, fix the profile, build a new Arm). The motor is
+        read before the write and refused if it reports torque on, holds torque or moves; where its firmware
+        cannot report torque state, ``torque_off_confirmed`` says the caller made sure it is de-energized
+        (Motor.set_id). A configured joint that had ``old`` is routed to ``new`` from then on
         (refresh() reads it again); update the profile file to keep the change.
         """
         lo, hi = ID_RANGE
@@ -723,6 +901,14 @@ class Arm:
         with self._lifecycle:
             if self._state not in (ArmState.DISCONNECTED, ArmState.CONNECTED):
                 raise StateError(f"set_motor_id() requires torque off, currently {self._state.name}")
+            # A joint's motor may not take another joint's id, even while that joint does not answer. A motor the
+            # profile does not have (a replacement, or one moved off its joint's id) may take a joint's id when
+            # nothing answers there.
+            other = next((j for j in self.config.joints if j.motor_id == new), None)
+            if other is not None and (any(j.motor_id == old for j in self.config.joints) or replacing != other.name):
+                raise ArmError(f"motor ID {new} belongs to {other.label} in the profile; pick a free id, or, for a "
+                               f"motor that is not in the profile and replaces it, name the joint "
+                               f"(replacing={other.name!r}; set-id --replacing {other.name})")
             joint = next((j for j in self.config.joints if j.motor_id == old), None) or JointConfig(
                 motor_id=old, lo=-math.pi, hi=math.pi, kp=0.0, kd=0.0)
             target = Motor(joint, self._backend, self.config.host_id)
@@ -747,12 +933,25 @@ class Arm:
                     taken = False
                 if taken:
                     raise ArmError(f"motor ID {new} already answers on the bus")
-                target.set_id(new, timeout)
+                try:
+                    target.set_id(new, timeout, torque_off_confirmed=torque_off_confirmed)
+                except RouteUnverified as e:
+                    # Either id may now reach the wrong motor: the joints configured at both ends are unverified.
+                    for i, j in enumerate(self.config.joints):
+                        if j.motor_id in (old, new):
+                            self._unverified[i] = str(e)
+                    raise
                 self._rekey(old, new, target)
             finally:
                 if opened:
                     self._backend.close()
                 self._backend.set_recv_callback(self._on_frame)
+
+    def _refuse_unverified_routes(self) -> None:
+        if self._unverified:
+            names = ", ".join(self.config.joints[i].label for i in sorted(self._unverified))
+            raise ConnectError(f"{names}: id unverified after a set-id that left both ids answering; scan the bus, "
+                               "fix the profile, and use a new Arm")
 
     def _rekey(self, old: int, new: int, changed: Motor) -> None:
         """After an id change, route the joint that had ``old`` to its motor at ``new``."""
@@ -852,89 +1051,74 @@ class Arm:
 
         The path starts at the commanded pose and eases in and out (minimum jerk); each control tick of it is
         solved by the numpy trajectory IK (trajectory_ik.py; never the JAX one, whose first solve compiles for tens
-        of seconds) and streamed through the joint targets, so no tick moves
+        of seconds) in a helper process, so the solve never holds up the control loop (the first call starts the
+        helper, about a second), and streamed through the joint targets, so no tick moves
         a joint further than its speed allows and a small tool move stays a small joint move. Joints past the
-        chain (the gripper) keep their command. Refused (False, nothing sent) when not ENABLED or when the end
-        pose is out of reach within the soft limits. With ``wait`` it blocks until arrival as move_to() does
-        (False on timeout, a fault or newer targets taking over); without it the path streams in the background.
-        Setting ``cancel`` stops the motion where it is (holding the measured pose) and returns False.
-        ArmError without a URDF.
+        chain (the gripper) keep their command. Refused (False, nothing sent, the arm keeps holding its commanded
+        pose) when not ENABLED, when the end pose is out of reach within the soft limits, or when planning does not
+        finish: it is stopped after ``timeout`` seconds, when ``cancel`` is set, or past its own limit of a few
+        seconds beyond the expected solve (_planner.py). With ``wait`` it then blocks until arrival as move_to()
+        does (False after ``timeout`` seconds counted from the end of planning, on a fault or when newer targets
+        take over); without it the path streams in the background. Setting ``cancel`` stops the motion where it
+        is (holding the measured pose) and returns False. ArmError without a URDF.
         """
         chain = self.chain
-        if self._state is not ArmState.ENABLED:
-            log.warning("move_ee rejected: state=%s", self._state.name)
-            return False
         target = [float(v) for v in xyz]
         if len(target) != 3 or (rpy is not None and len(rpy) != 3):
             raise ValueError("xyz (and rpy) need three values")
         if speed is not None and not (math.isfinite(speed) and speed > 0):
             raise ValueError("speed must be positive")
+        # Admission and ownership together, before any setup: a move_ee that pauses here cannot claim a session
+        # that an e-stop and a new enable started after it was called.
+        token = self._claim_motion()
+        if token is None:
+            log.warning("move_ee rejected: state=%s returning=%s", self._state.name, self._returning)
+            return False
         cfg = self.config
         ik = trajectory_ik.TrajectoryIK.from_config(cfg, chain=chain)
+        stopped = _MotionStop(self, token, cancel)
         current = self.get_commanded_positions()
         q0 = np.asarray(current[:chain.n], dtype=float)
-        end = chain.ik(target, np.clip(q0, ik.lo, ik.hi), rpy=None if rpy is None else [float(v) for v in rpy],
-                       limits=(ik.lo, ik.hi))
-        if not end.ok:
-            log.warning("move_ee rejected: no solution within the limits (%.1f mm, %.2f deg off)",
-                        end.pos_err * 1e3, math.degrees(end.rot_err))
+        # Solved in a helper process (_planner.py): an in-process solve holds the interpreter lock the control loop
+        # and the CAN receive thread need, and starved them on small computers.
+        plan = _planner.plan(chain, ik, target, None if rpy is None else [float(v) for v in rpy], q0,
+                             cfg.control_rate_hz, speed, isolated=self.PLAN_IN_HELPER, limit=timeout, cancel=stopped)
+        if stopped.superseded():
+            log.warning("move_ee dropped: a newer command, stop, e-stop, disable or fault took over while its path "
+                        "was planned; nothing was sent")
             return False
-        start, goal = chain.fk(q0), chain.fk(end.q)
-        goal[:3, 3] = target
-        if rpy is not None:
-            goal[:3, :3] = kinematics.rpy_to_matrix([float(v) for v in rpy])
-        rate = cfg.control_rate_hz
-        speeds = np.minimum(ik.max_velocity, math.inf if speed is None else speed)
-        # Minimum jerk peaks at 1.875x the mean speed; a path the cap still shortens is retimed slower.
-        seconds = max(EE_MIN_SECONDS, 1.25 * float(np.max(1.875 * np.abs(np.asarray(end.q) - q0) / speeds)))
-        ticks = int(math.ceil(seconds * rate))
-        for _ in range(4):
-            # the goal held a while at the end lets the smoothed solve settle onto it
-            hold = max(int(math.ceil(EE_MIN_SECONDS * rate / 2)), ticks // 5)
-            poses = trajectory_ik.straight_line(start, goal, ticks)
-            poses = np.concatenate([poses, np.repeat(goal[None], hold, axis=0)])
-            plan = trajectory_ik.solve_path(ik, poses, q0, rate, speed)
-            if not plan.capped.any():
-                break
-            ticks = int(math.ceil(ticks * 1.5))
-        if plan.pos_err[-1] > EE_POSITION_TOL or plan.rot_err[-1] > EE_ANGLE_TOL:
-            log.warning("move_ee rejected: the path ends %.1f mm, %.2f deg off the goal",
-                        plan.pos_err[-1] * 1e3, math.degrees(plan.rot_err[-1]))
+        if plan.q is None:
+            log.warning("move_ee rejected: %s; nothing was sent", plan.reason)
             return False
         rows = [q.tolist() + current[chain.n:] for q in plan.q]
         if cancel is not None and cancel.is_set():
             return False
         deadline = None if timeout is None else time.monotonic() + timeout
         if not wait:
-            if not self._set_targets(rows[0], speed):
+            if not self._set_targets(rows[0], speed, token):
                 return False
-            threading.Thread(target=self._stream, args=(rows, speed, cancel, deadline), daemon=True,
+            threading.Thread(target=self._stream, args=(rows, speed, cancel, deadline, token), daemon=True,
                              name="move_ee").start()
             return True
-        if not self._stream(rows, speed, cancel, deadline):
+        if not self._stream(rows, speed, cancel, deadline, token):
             return False
         remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-        return self.move_to(rows[-1], speed=speed, timeout=remaining, wait=True, cancel=cancel)
+        return self._move_to(rows[-1], speed, remaining, True, cancel, token)
 
     def _stream(self, rows: list[list[float]], speed: Optional[float], cancel: Optional[threading.Event],
-                deadline: Optional[float]) -> bool:
-        """Send ``rows`` as joint targets, one per control period. False when cancelled (holding the measured
-        pose), past ``deadline``, refused, or when newer targets take over."""
+                deadline: Optional[float], token: int) -> bool:
+        """Send ``rows`` as joint targets, one per control period, while motion ``token`` is current. False when
+        cancelled (holding the measured pose), past ``deadline``, refused, or when anything newer takes over."""
         period = 1.0 / self.config.control_rate_hz
         due = time.monotonic()
-        sent = None
         for row in rows:
             if cancel is not None and cancel.is_set():
-                self.hold_current_position()
+                self._hold_if_owner(token)
                 return False
             if deadline is not None and time.monotonic() > deadline:
                 return False
-            with self._target_lock:
-                if sent is not None and self._user_targets != sent:
-                    return False
-            if not self._set_targets(row, speed):
+            if not self._set_targets(row, speed, token):
                 return False
-            sent = row
             due += period
             time.sleep(max(0.0, due - time.monotonic()))
         return True
@@ -943,7 +1127,9 @@ class Arm:
     def set_joint_targets(self, targets: list[float]) -> bool:
         return self._set_targets(targets, None)
 
-    def _set_targets(self, targets: Sequence[float], speed: Optional[float]) -> bool:
+    def _set_targets(self, targets: Sequence[float], speed: Optional[float], token: Optional[int] = None) -> bool:
+        """Set the targets. Without ``token`` this is a new command and supersedes any motion in flight; with it,
+        the targets are taken only while that motion is still current."""
         if len(targets) != self.config.n_joints or not all(math.isfinite(t) for t in targets):
             log.warning("set_joint_targets rejected: need %d finite targets, got %s", self.config.n_joints, targets)
             return False
@@ -953,6 +1139,10 @@ class Arm:
             if self._state is not ArmState.ENABLED or self._returning:
                 log.warning("set_joint_targets rejected: state=%s returning=%s", self._state.name, self._returning)
                 return False
+            if token is None:
+                self._motion += 1
+            elif token != self._motion:
+                return False   # superseded: something newer owns the targets
             if not self._targets_received:
                 # Startup sync is judged against the first real target, not the enable pose.
                 now = time.monotonic()
@@ -972,12 +1162,19 @@ class Arm:
         motion where it is (holding the measured pose) and returns False. Targets are refused
         unless ENABLED.
         """
+        return self._move_to(q, speed, timeout, wait, cancel, None)
+
+    def _move_to(self, q: Sequence[float], speed: Optional[float], timeout: Optional[float], wait: bool,
+                 cancel: Optional[threading.Event], token: Optional[int]) -> bool:
+        """move_to(); with ``token`` it continues that motion (taken only while it is current)."""
         q = [float(x) for x in q]
         if speed is not None and not (math.isfinite(speed) and speed > 0):
             raise ValueError("speed must be positive")
         if cancel is not None and cancel.is_set():
             return False
-        if not self._set_targets(q, speed):
+        if token is None:
+            token = self._take_motion()
+        if not self._set_targets(q, speed, token):
             return False
         if not wait:
             return True
@@ -993,10 +1190,10 @@ class Arm:
             if self._state is not ArmState.ENABLED or not self._running:
                 return False
             if cancel is not None and cancel.is_set():
-                self.hold_current_position()
+                self._hold_if_owner(token)
                 return False
             with self._target_lock:
-                if self._user_targets != q:
+                if self._motion != token or self._user_targets != q:
                     return False
             pos = self.get_joint_positions()
             if all(math.isfinite(p) and abs(p - g) <= cfg.rest_arrived
@@ -1012,10 +1209,18 @@ class Arm:
 
     def hold_current_position(self) -> bool:
         """Freeze the arm at its latest measured pose without releasing torque."""
+        return self._hold_if_owner(None)
+
+    def _hold_if_owner(self, token: Optional[int]) -> bool:
+        """hold_current_position(); with ``token``, only while that motion still owns the targets (checked under the
+        lock the hold commits with, so a newer command is never overwritten)."""
         if self._state not in (ArmState.ENABLED, ArmState.FAULT):
             return False
         positions = self.get_joint_positions()
         with self._target_lock:
+            if token is not None and token != self._motion:
+                return False
+            self._motion += 1
             for i, p in enumerate(positions):
                 if math.isfinite(p):
                     self._user_targets[i] = p
@@ -1030,13 +1235,14 @@ class Arm:
         stalled (a loaded joint holds a standing error). Bounded by rest_timeout. Never raises.
         New targets are refused while it runs.
         """
-        try:
-            return self._return_to_rest(rest)
-        except Exception:
-            log.exception("return to rest failed")
-            return False
-        finally:
-            self._returning = False
+        with self._lifecycle:
+            try:
+                return self._return_to_rest(rest)
+            except Exception:
+                log.exception("return to rest failed")
+                return False
+            finally:
+                self._returning = False
 
     def _return_to_rest(self, rest: Optional[list[float]] = None) -> bool:
         cfg = self.config
@@ -1048,6 +1254,8 @@ class Arm:
         positions = self.get_joint_positions()
         with self._target_lock:
             self._returning = True
+            self._motion += 1
+            token = self._motion
             self._speed = None
             for i, p in enumerate(positions):
                 if math.isfinite(p):
@@ -1064,9 +1272,11 @@ class Arm:
         if not self._rest_feedback_ok(include, start):
             return False
         with self._target_lock:
+            if self._motion != token:
+                return False
             self._synced = [True] * cfg.n_joints
         worst = max(abs(start[i] - rest[i]) for i in include)
-        if worst <= cfg.rest_arrived and self._measured_since(include, sequences):
+        if worst <= cfg.rest_arrived and self._measured_since(include, sequences) and self._recent(include):
             return True
         period = 1.0 / cfg.rest_rate_hz
         duration = worst / cfg.rest_speed
@@ -1079,18 +1289,20 @@ class Arm:
             if time.monotonic() >= deadline or not self._rest_active():
                 break
             with self._target_lock:
+                if self._motion != token:
+                    return False   # an e-stop, disable or new session took over: never write into it
                 for i in include:
                     self._user_targets[i] = start[i] + (rest[i] - start[i]) * frac
             time.sleep(period)
             if not self._rest_feedback_ok(include, self.get_joint_positions()):
                 return False
         best, stalled = math.inf, 0
-        while time.monotonic() < deadline and self._rest_active():
+        while time.monotonic() < deadline and self._rest_active() and self._motion == token:
             pos = self.get_joint_positions()
             if not self._rest_feedback_ok(include, pos):
                 return False
             worst = max(abs(pos[i] - rest[i]) for i in include)
-            fresh = self._measured_since(include, sequences)
+            fresh = self._measured_since(include, sequences) and self._recent(include)
             if worst <= cfg.rest_arrived and fresh:
                 return True
             if best - worst < cfg.rest_stall_improvement:
@@ -1119,13 +1331,19 @@ class Arm:
         silent."""
         return all(self.motors[i].feedback_sequence != sequences[i] for i in include)
 
+    def _recent(self, include: list[int]) -> bool:
+        """Is every joint's latest reading younger than feedback_timeout? Rest is judged (and torque released) only
+        on such readings: a loop that stalled after the motors last answered leaves nothing unanswered, but its
+        readings say nothing about where the arm is now."""
+        return all(self.motors[i].feedback_age <= self.config.feedback_timeout for i in include)
+
     def _rest_feedback_ok(self, include: list[int], positions: list[float]) -> bool:
         for i in include:
             label = self.config.joints[i].label
             if i in self._faulted:
                 log.error("return to rest aborted: %s is faulted", label)
                 return False
-            if not math.isfinite(positions[i]) or self.motors[i].feedback_age > self.config.feedback_timeout:
+            if not math.isfinite(positions[i]) or self._reply_late(i) > self.config.feedback_timeout:
                 log.error("return to rest aborted: %s feedback is stale", label)
                 return False
         return True
@@ -1166,6 +1384,7 @@ class Arm:
             commands = list(self._internal)
         feedforward = self._feedforward(commands, now)
         paced = self._backend.feedback_paced_control
+        last_send = None
         for i, j in enumerate(cfg.joints):
             if not self._may_send(session):
                 return
@@ -1181,23 +1400,30 @@ class Arm:
                 continue
             # A faulted (not released) joint keeps receiving its frozen hold command.
             position, kp, kd = commands[i], j.kp, j.kd
+            tau = feedforward[i]
             sequence = motor.feedback_sequence
             try:
                 hold = self._hold.get(i)
                 if hold is not None and i not in self._faulted and kp > 0:
                     position, kp, kd = self._gripper_command(i, j, hold, commands[i], now)
-                motor.send_command(self._to_motor(i, position), 0.0, kp, kd, feedforward[i])
+                if last_send is not None:
+                    # Space the frames so the replies never burst into a small adapter FIFO.
+                    gap = FRAME_SPACING_S - (time.perf_counter() - last_send)
+                    if gap > 0:
+                        self._busy_wait_us(gap * 1e6)
+                last_send = time.perf_counter()
+                sent_at = time.monotonic()
+                motor.send_command(self._to_motor(i, position), 0.0, kp, kd, tau)
             except Exception as e:
                 if i not in self._faulted:
                     self._enter_fault(f"{j.label}: command failed ({e})", i)
                 continue
+            self._awaiting[i] = self._still_awaiting(self._awaiting[i], motor.feedback_age, sent_at)
             if paced:
                 # Old USB-SLCAN firmware has no outbound USB queue and a three-frame CAN RX
                 # FIFO: wait for this reply before commanding the next motor. A timeout does not
                 # skip the remaining motors; the feedback watchdog makes the safety decision.
                 self._wait_reply(motor, sequence, self._backend.feedback_wait_timeout)
-            else:
-                self._busy_wait_us(150)
         # Non-clearing status poll: at most one motor per tick (the longest-waiting one) so the
         # replies never burst into a small adapter FIFO.
         due = [(self._poll_sent.get(m.motor_id, 0.0), i) for i, m in enumerate(self.motors)
@@ -1206,12 +1432,46 @@ class Arm:
             sent_at, i = min(due)
             if now - sent_at >= cfg.fault_poll_interval:
                 self._poll_sent[self.motors[i].motor_id] = now
+                if last_send is not None:
+                    gap = FRAME_SPACING_S - (time.perf_counter() - last_send)
+                    if gap > 0:
+                        self._busy_wait_us(gap * 1e6)
+                # A query that fails to go out counts as unanswered too: if none can be sent, the status deadline
+                # still runs out.
+                sent_at = time.monotonic()
+                self._awaiting_status[i] = self._still_awaiting(self._awaiting_status[i],
+                                                                self.motors[i].status_age, sent_at)
                 try:
                     self.motors[i].poll_status()
                 except Exception as e:
                     log.error("fault query to motor %d failed: %s", self.motors[i].motor_id, e)
         self._tick_count += 1
         self._check_health()
+
+    @staticmethod
+    def _still_awaiting(since: Optional[float], reply_age: float, sent_at: float) -> float:
+        """When the oldest unanswered request to a motor went out, given one more sent at ``sent_at``: ``since``
+        while no reply has come after it, else ``sent_at``. ``reply_age``: age of the motor's latest reply
+        (feedback_age or status_age)."""
+        if since is None or time.monotonic() - reply_age >= since:
+            return sent_at
+        return since
+
+    @staticmethod
+    def _late(since: Optional[float], reply_age: float) -> float:
+        """How long the oldest request sent at ``since`` has gone unanswered (0 when answered or none is out).
+        Measured from the request, not from the last reply, so a control loop that could not run for a while
+        (a stalled computer) is not taken for a silent motor."""
+        now = time.monotonic()
+        if since is None or now - reply_age >= since:
+            return 0.0
+        return now - since
+
+    def _reply_late(self, i: int) -> float:
+        """Seconds the oldest command to motor ``i`` has gone without a reply (outside a session: its feedback age)."""
+        m = self.motors[i]
+        since = self._awaiting[i]
+        return m.feedback_age if since is None else self._late(since, m.feedback_age)
 
     def _make_gravity(self) -> Optional[gravity.GravityFeedforward]:
         """This session's gravity feed-forward, or None (no URDF or gravity_scale 0). Raises
@@ -1288,16 +1548,33 @@ class Arm:
         return min(present + cfg.startup_step, max(present - cfg.startup_step, goal))
 
     def _control_loop(self, session: int) -> None:
+        # On a big.LITTLE computer the loop runs on the fast cores, and while it runs other Python threads give
+        # up the interpreter lock sooner (realtime.py).
+        realtime.pin_to_fast_cpus()
+        realtime.switch_interval.acquire()
+        try:
+            self._run_loop(session)
+        finally:
+            realtime.switch_interval.release()
+
+    def _run_loop(self, session: int) -> None:
         dt = 1.0 / self.config.control_rate_hz
-        next_t = time.perf_counter()
+        next_t = last = time.perf_counter()
         while self._may_send(session):
+            # Commands advance by the time that really passed since the previous tick (at most a few periods), so
+            # a computer that cannot keep the profile's rate still moves the arm at the commanded speed, and the
+            # early tick that follows a late one is credited only its shorter interval.
+            started = time.perf_counter()
+            elapsed = min(max(0.0, started - last), MAX_TICK_PERIODS * dt)
+            last = started
             try:
-                self._tick(dt, session)
+                self._tick(elapsed, session)
             except Exception as e:
                 # Never abandon energized motors: the hold only exists while commands go out,
                 # so keep servicing (and reporting) until disable()/estop().
                 if self._state is ArmState.ENABLED or len(self.fault_reasons) < 100:
                     self._enter_fault(f"control loop exception: {e}")
+            self._measure_rate()
             next_t += dt
             remain = next_t - time.perf_counter()
             if remain > 0:
@@ -1305,26 +1582,45 @@ class Arm:
             else:
                 next_t = time.perf_counter()   # if we've fallen behind, reset rather than trying to catch up
 
+    def _measure_rate(self) -> None:
+        """Update loop_rate_hz once per LOOP_RATE_WINDOW_S; warn once per session when the loop is slow."""
+        now = time.monotonic()
+        start, ticks = self._rate_window
+        if now - start < LOOP_RATE_WINDOW_S:
+            return
+        self.loop_rate_hz = (self._tick_count - ticks) / (now - start)
+        self._rate_window = (now, self._tick_count)
+        target = self.config.control_rate_hz
+        if self.loop_rate_hz < SLOW_LOOP_SHARE * target:
+            self._slow_windows += 1
+            if self._slow_windows == 2:
+                log.warning("the control loop runs at %.0f Hz, below the profile's %.0f Hz: this computer cannot "
+                            "keep up. Speed limits still hold (each tick moves by the time that passed); fewer "
+                            "programs, or a faster computer, restore the rate", self.loop_rate_hz, target)
+        else:
+            self._slow_windows = 0
+
     def _check_health(self) -> None:
         """Evaluated every tick, in FAULT too: a second motor can still fail while holding."""
         if self._state not in (ArmState.ENABLED, ArmState.FAULT):
             return
         cfg = self.config
         status_deadline = 2 * cfg.fault_poll_interval + cfg.feedback_timeout
-        # Only the control loop asks for status, so a reply's age counts from when it took over.
-        polling_for = time.monotonic() - self._polling_since
+        # Silence counts from the oldest unanswered command or status query, not from the last reply: a loop that
+        # could not run (or poll) for a while has not heard from the motors because it did not ask.
         for i, (m, j) in enumerate(zip(self.motors, cfg.joints)):
             if self._skipped(i):
                 continue
             reason = None
             fb = m.feedback
-            status_age = min(m.status_age, polling_for)
-            if m.feedback_age > cfg.feedback_timeout:
-                reason = f"feedback timeout {m.feedback_age:.2f}s -- check bus/power"
+            late = self._late(self._awaiting[i], m.feedback_age)
+            status_late = self._late(self._awaiting_status[i], m.status_age)
+            if late > cfg.feedback_timeout:
+                reason = f"feedback timeout {late:.2f}s -- check bus/power"
             elif m.fault_latched:
                 reason = f"motor fault -- {m.fault_latched}"
-            elif status_age > status_deadline:
-                reason = f"no fault-status reply for {status_age:.2f}s"
+            elif status_late > status_deadline:
+                reason = f"no fault-status reply for {status_late:.2f}s"
             elif j.max_temperature_c is not None and fb.temperature >= j.max_temperature_c:
                 reason = f"overtemperature {fb.temperature:.1f} °C (limit {j.max_temperature_c:.0f} °C)"
             elif j.warning_is_fault and fb.warning:
@@ -1334,8 +1630,28 @@ class Arm:
             if reason:
                 self._enter_fault(f"{j.label}: {reason}", i)
 
+    def _end_motion(self) -> None:
+        """Invalidate any motion in flight (a move_ee being planned or streamed)."""
+        with self._target_lock:
+            self._motion += 1
+
+    def _take_motion(self) -> int:
+        """Start a new motion, superseding any in flight; returns its token."""
+        with self._target_lock:
+            self._motion += 1
+            return self._motion
+
+    def _claim_motion(self) -> Optional[int]:
+        """_take_motion() if the arm takes targets now (ENABLED, not returning to rest), else None."""
+        with self._target_lock:
+            if self._state is not ArmState.ENABLED or self._returning:
+                return None
+            self._motion += 1
+            return self._motion
+
     def _enter_fault(self, reason: str, index: Optional[int] = None) -> None:
         log.error("FAULT: %s", reason)
+        self._end_motion()
         self.fault_reasons.append(reason)
         if self.fault_reason is None:
             self.fault_reason = reason

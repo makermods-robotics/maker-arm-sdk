@@ -86,6 +86,9 @@ Every command takes `--json` and `--help`.
 These commands end with `--then rest` (return to where the arm started, then torque off; the usual
 default), `--then stay` (exit with torque on) or `--then release` (torque off where it is). If the
 return to rest cannot be confirmed, the arm keeps holding and the command exits with status 1.
+Near the rest pose (within the profile's `rest_window_deg`) the return presses the weight-carrying joints
+lightly onto their support, and torque goes off only after one more fresh reading shows the arm has not moved
+away from rest; otherwise it keeps holding at full gains (docs/safety.md).
 
 **Change the motors**
 
@@ -95,7 +98,7 @@ return to rest cannot be confirmed, the arm keeps holding and the command exits 
 | `release` | Torque off where the arm is: it drops unless it is at rest or supported. |
 | `clear-faults` | Clear motor faults once the cause is fixed. |
 | `zero` | Make the current pose the zero. Stored in the motors. |
-| `set-id` | Change one motor's CAN ID, with torque off: `set-id --from 7 --to 8`. |
+| `set-id` | Change one motor's CAN ID, motor de-energized: `set-id --from 7 --to 8`, and back with `set-id --from 8 --to 7 --replacing gripper` (a joint's ID in the profile only goes to a motor named as that joint's replacement). Refused if the motor reports torque on, holds torque or moves, or if the new ID answers. |
 
 ## Python
 
@@ -140,6 +143,14 @@ elbow_flex, wrist_flex, wrist_yaw, wrist_roll, gripper`.
 
 Once enabled, the arm runs its own 200 Hz loop. It keeps targets inside the joint limits, limits
 speed, adds gravity compensation, and holds the pose if anything faults.
+
+The loop is a Python thread, so heavy Python work in your own threads (a policy, IK in a loop) slows it: it
+shares the interpreter lock with them. `arm.loop_rate_hz` is the measured rate; below 90 % of the profile's the
+SDK warns once, and each tick still moves by the time that really passed, so speed limits hold. On a big.LITTLE
+board the loop and the CAN receive thread move to the fast cores by themselves, and `move_ee` solves its path in a
+helper process. Planning is bounded: when the helper has not finished a few seconds after its expected solve time,
+when `timeout` runs out, when `cancel` is set, or when a newer target, `stop()` or `estop()` takes over, `move_ee`
+returns False at once, nothing sent and the arm holding its pose. Set `ARM_SDK_THREAD_TUNING=off` to leave thread placement and the GIL switch interval alone.
 
 ### Your own teleoperation loop
 
@@ -202,6 +213,11 @@ than with numpy, so choose it for a long-running policy loop; `move_ee` and the 
 with Rig.load().camera("top") as cam:
     frame, stamp = cam.read()                   # BGR image, time in seconds
 ```
+
+A camera another program already serves over HTTP (a camera server, mjpg-streamer, an IP camera) is named by
+its URL: `maker-arm rig set-camera front url:http://127.0.0.1:8090/front/stream.mjpg`. A multipart MJPEG stream or
+a single-JPEG URL both work; only the newest frame is kept, frames are stamped when they arrive, and a stream that
+drops is reopened.
 
 Camera ids (`usb:<path>`) stay the same while a camera stays in the same USB port. On Windows cameras
 are not listed; name one by its index, `index:0`.

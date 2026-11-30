@@ -309,7 +309,7 @@ def test_move_ee_streams_bounded_steps_along_the_line(urdf):
     arm.enable()
     sent = []
     original = arm._set_targets
-    arm._set_targets = lambda targets, speed: sent.append(list(targets)) or original(targets, speed)
+    arm._set_targets = lambda targets, speed, *token: sent.append(list(targets)) or original(targets, speed, *token)
     try:
         start = arm.get_commanded_positions()
         goal, _ = kinematics.pose_to_xyz_rpy(tool_chain(urdf).fk([0.6]))
@@ -332,6 +332,193 @@ def test_move_ee_cancel_stops_and_holds(urdf):
         threading.Timer(0.1, cancel.set).start()
         assert arm.move_ee(goal.tolist(), speed=1.0, cancel=cancel) is False
         assert arm.get_commanded_positions()[0] < 1.0
+    finally:
+        teardown(arm)
+
+
+@pytest.fixture
+def hanging_planner(monkeypatch):
+    """move_ee's planning helper takes the request and never answers."""
+    planner = sdk._planner
+    real_helper = planner._Helper
+    monkeypatch.setattr(planner, "_pool", planner._Pool())
+    monkeypatch.setattr(planner, "_Helper",
+                        lambda: real_helper("import sys, time; sys.stdin.buffer.read(1); time.sleep(60)"))
+
+
+@pytest.mark.parametrize("stop", ["timeout", "cancel"])
+def test_move_ee_planning_that_does_not_finish_returns_false_holding(urdf, hanging_planner, caplog, stop):
+    arm, _, _ = model_arm(urdf)
+    arm.enable()
+    cancel = threading.Event()
+    try:
+        goal, _ = kinematics.pose_to_xyz_rpy(tool_chain(urdf).fk([0.6]))
+        # The loop's own rate on this computer, for comparison: a shared CI runner may be far below the profile's.
+        t_base, base_ticks = time.monotonic(), arm._tick_count
+        time.sleep(0.3)
+        baseline_hz = (arm._tick_count - base_ticks) / (time.monotonic() - t_base)
+        before, ticks = arm.get_commanded_positions(), arm._tick_count
+        if stop == "cancel":
+            threading.Timer(0.3, cancel.set).start()
+        t0 = time.monotonic()
+        with caplog.at_level("WARNING"):
+            ok = arm.move_ee(goal.tolist(), timeout=0.3 if stop == "timeout" else 30.0, cancel=cancel)
+        took = time.monotonic() - t0
+        assert ok is False and took < 1.5
+        assert ("timed out" if stop == "timeout" else "cancelled") in caplog.text and "nothing was sent" in caplog.text
+        assert arm.state is ArmState.ENABLED and arm.get_commanded_positions() == pytest.approx(before)
+        assert arm._tick_count - ticks > 0.5 * took * baseline_hz   # the loop kept its pace while planning was refused
+        assert arm.move_to(before, timeout=2.0)                                     # and the arm still takes targets
+    finally:
+        teardown(arm)
+
+
+@pytest.fixture
+def slow_planner(monkeypatch):
+    """move_ee's planning helper solves the path correctly, one second late."""
+    planner = sdk._planner
+    real_helper = planner._Helper
+    code = (f"from {sdk.__name__} import _planner as p\nimport time\nsolve = p.plan_ee\n"
+            "p.plan_ee = lambda *a, **k: (time.sleep(1.0), solve(*a, **k))[1]\np._serve()")
+    monkeypatch.setattr(planner, "_pool", planner._Pool())
+    monkeypatch.setattr(planner, "_Helper", lambda: real_helper(code))
+
+
+def move_ee_in_background(arm, goal, **kw):
+    result = {}
+
+    def run():
+        result["ok"] = arm.move_ee(goal, **kw)
+        result["at"] = time.monotonic()
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, result
+
+
+def test_a_newer_command_during_planning_owns_the_arm(urdf, slow_planner):
+    arm, _, _ = model_arm(urdf)
+    arm.enable()
+    try:
+        goal, _ = kinematics.pose_to_xyz_rpy(tool_chain(urdf).fk([0.8]))
+        thread, result = move_ee_in_background(arm, goal.tolist(), timeout=10.0)
+        time.sleep(0.3)
+        newer = [0.5] + arm.get_commanded_positions()[1:]
+        assert arm.move_to(newer, wait=False)
+        superseded = time.monotonic()
+        thread.join(5.0)
+        assert result["ok"] is False and result["at"] - superseded < 0.5
+        time.sleep(1.2)   # past the moment the plan would have been ready
+        with arm._target_lock:
+            assert arm._user_targets == pytest.approx(newer)
+    finally:
+        teardown(arm)
+
+
+def test_estop_and_enable_again_during_planning_sends_nothing_of_the_old_move(urdf, slow_planner):
+    arm, _, _ = model_arm(urdf)
+    arm.enable()
+    try:
+        goal, _ = kinematics.pose_to_xyz_rpy(tool_chain(urdf).fk([0.8]))
+        thread, result = move_ee_in_background(arm, goal.tolist(), timeout=10.0)
+        time.sleep(0.3)
+        arm.estop()
+        arm.enable()
+        held = arm.get_commanded_positions()
+        thread.join(5.0)
+        time.sleep(1.2)
+        assert result["ok"] is False
+        with arm._target_lock:
+            assert arm._user_targets == pytest.approx(held)
+    finally:
+        teardown(arm)
+
+
+def test_a_motion_superseded_after_planning_commits_no_row(urdf, monkeypatch):
+    # The last moment: the plan is ready, then a stop's hold takes over before the first row is committed.
+    arm, _, _ = model_arm(urdf)
+    arm.enable()
+    try:
+        goal, _ = kinematics.pose_to_xyz_rpy(tool_chain(urdf).fk([0.8]))
+        real_plan = sdk._planner.plan
+
+        def plan_then_hold(*a, **k):
+            k["cancel"] = None
+            result = real_plan(*a, **k)
+            arm.hold_current_position()
+            return result
+        monkeypatch.setattr(sdk._planner, "plan", plan_then_hold)
+        before = arm.get_commanded_positions()
+        assert arm.move_ee(goal.tolist(), timeout=5.0) is False
+        with arm._target_lock:
+            assert arm._user_targets == pytest.approx(before, abs=1e-3)
+    finally:
+        teardown(arm)
+
+
+def test_a_move_ee_that_pauses_in_setup_does_not_own_the_session_enabled_after_it(urdf, monkeypatch):
+    arm, _, _ = model_arm(urdf)
+    arm.enable()
+    try:
+        goal, _ = kinematics.pose_to_xyz_rpy(tool_chain(urdf).fk([0.8]))
+        setup = sdk.trajectory_ik.TrajectoryIK.from_config
+
+        def estop_and_enable_meanwhile(*a, **k):
+            arm.estop()
+            arm.enable()
+            return setup(*a, **k)
+        monkeypatch.setattr(sdk.trajectory_ik.TrajectoryIK, "from_config", estop_and_enable_meanwhile)
+        assert arm.move_ee(goal.tolist(), timeout=5.0) is False
+        held = arm.get_commanded_positions()
+        time.sleep(0.3)
+        with arm._target_lock:
+            assert arm._user_targets == pytest.approx(held, abs=1e-6)
+    finally:
+        teardown(arm)
+
+
+def test_a_cancelled_move_ee_never_overwrites_a_newer_command(urdf):
+    arm, _, _ = model_arm(urdf)
+    arm.enable()
+    try:
+        goal, _ = kinematics.pose_to_xyz_rpy(tool_chain(urdf).fk([1.2]))
+        cancel = threading.Event()
+        newer = [0.5, arm.get_commanded_positions()[1]]
+        read = arm.get_joint_positions
+        main = threading.current_thread()
+
+        def newer_command_meanwhile():
+            # the cancel path reads the pose to hold; a newer command lands just then
+            if cancel.is_set() and threading.current_thread() is main and not getattr(arm, "_sent_newer", False):
+                arm._sent_newer = True
+                arm.set_joint_targets(newer)
+            return read()
+        arm.get_joint_positions = newer_command_meanwhile
+        commit, rows = arm._set_targets, []
+
+        def cancel_while_streaming(targets, speed, token=None):
+            if token is not None:
+                rows.append(1)
+                if len(rows) == 5:
+                    cancel.set()
+            return commit(targets, speed, token)
+        arm._set_targets = cancel_while_streaming
+        assert arm.move_ee(goal.tolist(), speed=1.0, cancel=cancel) is False
+        assert getattr(arm, "_sent_newer", False)
+        with arm._target_lock:
+            assert arm._user_targets == pytest.approx(newer)
+    finally:
+        teardown(arm)
+
+
+def test_stop_does_not_release_a_weight_carrying_joint_left_out_of_the_return(urdf):
+    arm, _, fakes_ = model_arm(urdf, joints=[replace(j, return_to_rest=(i == 1))
+                                             for i, j in enumerate(model_joints())])
+    arm.enable()
+    try:
+        arm._synced = [True, True]
+        assert arm.move_to([0.8, arm.get_commanded_positions()[1]], timeout=3.0)   # the pendulum raised
+        assert arm.stop() is False
+        assert arm.state is ArmState.ENABLED and fakes_[1].enabled
     finally:
         teardown(arm)
 
@@ -360,7 +547,7 @@ def test_move_ee_refused_unless_enabled(urdf):
 def test_set_motor_id_reroutes_the_joint(monkeypatch):
     arm, _, _ = make_arm()
     arm.config.required_motor_ids = [1, 2]
-    monkeypatch.setattr(sdk.motor.Motor, "set_id", lambda self, new_id, timeout=0.5: None)
+    monkeypatch.setattr(sdk.motor.Motor, "set_id", lambda self, new_id, timeout=0.5, **kw: None)
     arm.set_motor_id(1, 9)
     assert arm.config.joints[0].motor_id == 9 and arm.config.required_motor_ids == [9, 2]
     assert arm.motors[0].motor_id == 9 and set(arm._by_id) == {9, 2}

@@ -6,8 +6,9 @@
    - it must be in MIT mode: the SDK only speaks MIT, and `scan` never finds a motor in RobStride's
      own protocol. If it ships in that protocol, switch it to MIT with RobStride's Motor Studio, then
      power-cycle it;
-   - set its CAN ID to the joint's ID (1–7) with `maker-arm set-id --from OLD --to ID` while it is the
-     only motor on the bus answering on OLD (or with RobStride's Motor Studio).
+   - set its CAN ID to the joint's ID (1–7), naming the joint it replaces, while it is the only motor on the
+     bus answering on OLD (or with RobStride's Motor Studio); for a new wrist_flex motor on RobStride's factory
+     ID 127: `maker-arm set-id --arm arm1 --from 127 --to 4 --replacing wrist_flex`.
 4. Install the linkage and put the arm in the zero pose (folded against the base, gripper fully
    closed).
 5. Run `maker-arm zero --motor ID`.
