@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-- Maker Arm v2 (Maker Arm Plus): the `RS10P` motor model (MIT ranges from RobStride's RS10P manual: ±12.57 rad,
-  ±13 rad/s, ±42 N·m) and the `maker_arm_v2` profile, the v1 arm with RS10P on J2/J3. Shipped profiles can be chosen
-  by name (`--config maker_arm_v2`, or `profile:` in the rig file); `maker-arm doctor` lists them. v1 stays the
-  default. Tested on a v2 arm (RS00 firmware 0.0.3.36, RS10P 0.10.0.4).
-- Parameter replies a motor sends to the host ID without its motor ID (the v2 motors do) are taken only as the answer
+- Maker Arm Pro: the `RS10P` motor model (MIT ranges from RobStride's RS10P manual: ±12.57 rad, ±13 rad/s,
+  ±42 N·m) and the `maker_arm_pro` profile, the Maker Arm with RS10P on J2/J3. Shipped profiles can be chosen by
+  name (`--config maker_arm_pro`, `profile: maker_arm_pro` in the rig file, `Arm.from_yaml("maker_arm_pro", ...)`);
+  `maker-arm doctor` lists them. `maker_arm_v1` stays the default. Tested on a Maker Arm Pro (RS00 firmware
+  0.0.3.36, RS10P 0.10.0.4).
+- Parameter replies a motor sends to the host ID without its motor ID (the Maker Arm Pro motors do) are taken only as the answer
   to the read in flight, one read per bus at a time; one was misread as a fault report from motor 5.
 - MIT only: `tools/engineering/switch_protocol.py` and every other use of RobStride's own protocol are removed. A motor
   that ships in RobStride's protocol is switched to MIT with RobStride's Motor Studio before it joins an arm.

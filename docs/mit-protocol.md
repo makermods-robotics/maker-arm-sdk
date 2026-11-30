@@ -17,7 +17,7 @@ parameter replies come back on `0x300|id` (read) or `0x400|id` (write).
 | Param read | ID `0x300|id`: index LE16, 6 zero bytes | firmware >= RS00 0.0.3.27 / RS02 0.2.3.32 |
 | Param write | ID `0x400|id`: index LE16, 2 zero bytes, value LE32 | same firmware |
 
-Parameter replies come back on `0x300|id` / `0x400|id`, or, on the Maker Arm v2 motors (RS00 and
+Parameter replies come back on `0x300|id` / `0x400|id`, or, on the Maker Arm Pro motors (RS00 and
 RS10P), on the host ID as index LE16, 2 zero bytes, value LE32, with no motor ID. The first byte of
 such a reply can look like a motor ID (`run_mode` 0x7005 starts with 05), so the SDK reads one
 parameter at a time per bus and takes a host-ID reply only as the answer to the read in flight.

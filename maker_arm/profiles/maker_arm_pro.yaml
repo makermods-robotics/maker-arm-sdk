@@ -1,8 +1,8 @@
-# Maker Arm v2 follower: the v1 arm with RobStride 10P motors (25:1, ±42 N·m MIT range) on J2/J3
+# Maker Arm Pro follower: the Maker Arm with RobStride 10P motors (25:1, ±42 N·m MIT range) on J2/J3
 # instead of RS02. 7 RobStride motors, MIT protocol, classic CAN 1 Mbit/s.
 # Zero pose (set with `maker-arm zero`): folded against the base, gripper fully closed.
 # Limits are the mechanical stops with a 0.05 rad backoff, in motor degrees.
-# Limits, gains, tool point and URDF are the v1 values (LeRobot MakerFollowerConfig,
+# Limits, gains, tool point and URDF are the Maker Arm (maker_arm_v1) values (LeRobot MakerFollowerConfig,
 # makermods-robotics/lerobot@5ce2fe41a). Each 10P is about 80 g heavier than the RS02 it replaces,
 # so the gravity model slightly underestimates J2/J3 holding torque.
 host_id: 253

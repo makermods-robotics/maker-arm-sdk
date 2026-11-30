@@ -1,7 +1,7 @@
 # Replacing a motor
 
 1. Support and fully depower the arm.
-2. Install the correct model: `RS00` on J1 and J4–J7; on J2/J3 `RS02` (v1) or `RS10P` (v2).
+2. Install the correct model: `RS00` on J1 and J4–J7; on J2/J3 `RS02` (Maker Arm) or `RS10P` (Maker Arm Pro).
 3. Prepare the replacement (done once, before it joins the arm):
    - it must be in MIT mode: the SDK only speaks MIT, and `scan` never finds a motor in RobStride's
      own protocol. If it ships in that protocol, switch it to MIT with RobStride's Motor Studio, then
