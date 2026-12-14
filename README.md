@@ -175,11 +175,20 @@ elbow_flex, wrist_flex, wrist_yaw, wrist_roll, gripper`.
 Once enabled, the arm runs its own 200 Hz loop. It keeps targets inside the joint limits, limits
 speed, adds gravity compensation, and holds the pose if anything faults.
 
-The loop is a Python thread, so heavy Python work in your own threads (a policy, IK in a loop) slows it: it
-shares the interpreter lock with them. `arm.loop_rate_hz` is the measured rate; below 90 % of the profile's the
-SDK warns once, and each tick still moves by the time that really passed, so speed limits hold. On a big.LITTLE
-board the loop and the CAN receive thread move to the fast cores by themselves, and `move_ee` solves its path in a
-helper process. Planning is bounded: when the helper has not finished a few seconds after its expected solve time,
+The loop shares Python's interpreter lock with other threads. Heavy computation can slow it down.
+`arm.loop_rate_hz` reports the measured rate. The SDK warns when two consecutive windows fall below
+90% of the configured rate. To spot a single stall, check `arm.status()["max_tick_gap_s"]` for the longest
+interval between tick starts and `arm.status()["max_tick_duration_s"]` for the longest tick. Both are in
+seconds and reset to `None` at the start of each enabled session. The motion step stays capped even
+when a tick is late.
+
+The powered `check --sine` report includes a `feedback` section in JSON for every joint, including
+joints held in place. It counts each observed reply once. The rate and longest gap use host receive
+times. Position span and the standard deviations of velocity and torque describe the whole trial.
+A held joint can still experience changing loads as the other joints move.
+
+On a big.LITTLE board the loop and the CAN receive thread move to the fast cores by themselves.
+`move_ee` solves its path in a helper process. If the helper exceeds its expected solve time by a few seconds,
 when `timeout` runs out, when `cancel` is set, or when a newer target, `stop()` or `estop()` takes over, `move_ee`
 returns False at once, nothing sent and the arm holding its pose. Set `ARM_SDK_THREAD_TUNING=off` to leave thread placement and the GIL switch interval alone.
 

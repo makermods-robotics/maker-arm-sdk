@@ -138,10 +138,11 @@ def test_stale_feedback_falls_back_to_the_goal(urdf):
     with arm._target_lock:
         arm._user_targets[0] = arm._internal[0] = 0.8
     for m in arm.motors:
-        m._fb_time = time.monotonic()
+        m._feedback = replace(m.feedback, received_at=time.monotonic())
     arm._tick(0.005)
     assert sent_tau(fakes)[0] == pytest.approx(holding(urdf, 0.3), abs=TOL)
-    arm.motors[0]._fb_time = time.monotonic() - (gravity.STALE_S + 0.05)
+    m = arm.motors[0]
+    m._feedback = replace(m.feedback, received_at=time.monotonic() - (gravity.STALE_S + 0.05))
     arm._tick(0.005)
     assert sent_tau(fakes)[0] == pytest.approx(holding(urdf, 0.8), abs=TOL)
     teardown(arm)

@@ -63,6 +63,8 @@ def test_sine_measures_a_known_lag(bench, tmp_path):
     doc = bench.json("check", "--sine", "5", "--period", "0.5", "--cycles", "3", "--joints", "elbow_flex",
                      "--csv", path, "--yes")
     assert doc["mode"] == "sine" and doc["then"] == "rest" and list(doc["joints"]) == ["elbow_flex"]
+    assert doc["feedback"]["shoulder_lift"]["samples"] > 1
+    assert doc["feedback"]["shoulder_lift"]["torque_std"] is not None
     elbow = doc["joints"]["elbow_flex"]
     # the control loop adds a few ticks on top of the motor's own lag, more on a loaded machine
     assert lag - 0.005 <= elbow["lag_s"] <= lag + 0.08
@@ -111,3 +113,23 @@ def test_jog_stops_between_steps_when_interrupted(monkeypatch):
         check.jog(arm, a, print, stop)
     assert arm._user_targets == pytest.approx(targets, abs=1e-3)   # no jog target went out
     arm.disable()
+
+
+def test_held_joint_feedback_uses_each_new_packet_once():
+    motor = SimpleNamespace(feedback=None)
+    arm = SimpleNamespace(motors=[motor])
+    rows = [[]]
+    for t, torque in [(0.99, 9), (1.0, -0.8), (1.0, -0.8), (1.02, 0.8)]:
+        motor.feedback = SimpleNamespace(received_at=t, position=0.3, velocity=torque / 10, torque=torque)
+        check.record_feedback(arm, rows, 1.0)
+    stats = check.feedback_stats(rows[0])
+    assert stats["samples"] == 2
+    assert stats["position_span"] == 0
+    assert stats["rate_hz"] == pytest.approx(50)
+    assert stats["max_gap_s"] == pytest.approx(0.02)
+    assert stats["torque_std"] == pytest.approx(0.8)
+    assert stats["velocity_std"] == pytest.approx(0.08)
+    for count in (0, 1):
+        sparse = check.feedback_stats(rows[0][:count])
+        assert sparse["samples"] == count
+        assert sparse["rate_hz"] is None and sparse["torque_std"] is None

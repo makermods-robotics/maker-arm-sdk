@@ -7,7 +7,8 @@ the measured displacement decides PASS/FAIL, then the joint returns to its start
 --sine AMPL_DEG --period S --cycles N: the selected joints (default: all but the gripper) follow
 a sine around the current pose while commanded and measured positions are logged at the control
 rate. Reports per joint the RMS and max tracking error, a lag estimate, peak torque and
-temperature rise; --csv keeps the samples.
+temperature rise. Also reports timing and variation in feedback on every joint, including
+those held in place. --csv keeps the selected joints' tracking samples.
 
 --at NAME=DEG,... moves there first (slowly), so the test runs clear of the table, e.g.
 --at shoulder_lift=-30,elbow_flex=40.
@@ -138,6 +139,24 @@ def analyse(log, names, selected, period) -> dict:
     return report
 
 
+def feedback_stats(samples) -> dict:
+    """Spread of distinct observed replies, including any real motion or load changes."""
+    if len(samples) < 2:
+        return {"samples": len(samples), "rate_hz": None, "max_gap_s": None,
+                "position_span": None, "velocity_std": None, "torque_std": None}
+    t, pos, vel, tau = np.asarray(samples).T
+    return {"samples": len(samples), "rate_hz": float((len(t) - 1) / (t[-1] - t[0])),
+            "max_gap_s": float(np.diff(t).max()), "position_span": float(np.ptp(pos)),
+            "velocity_std": float(np.std(vel)), "torque_std": float(np.std(tau))}
+
+
+def record_feedback(arm, samples, start):
+    for motor, rows in zip(arm.motors, samples):
+        fb = motor.feedback
+        if fb and fb.received_at >= start and (not rows or fb.received_at > rows[-1][0]):
+            rows.append((fb.received_at, fb.position, fb.velocity, fb.torque))
+
+
 def sine(arm: Arm, a, say, stop) -> dict:
     cfg = arm.config
     names = arm.joint_names
@@ -155,6 +174,7 @@ def sine(arm: Arm, a, say, stop) -> dict:
                            f"[{math.degrees(j.lo):.1f}, {math.degrees(j.hi):.1f}]")
     rate = cfg.control_rate_hz
     log = []
+    samples = [[] for _ in names]
     t0 = time.monotonic()
     duration = a.cycles * a.period
     while not stop.event.is_set():
@@ -165,6 +185,7 @@ def sine(arm: Arm, a, say, stop) -> dict:
         if not arm.set_joint_targets(cmd):
             raise CliError(f"targets refused: {arm.state.name} {arm.fault_reason or ''}")
         log.append((t, cmd, arm.get_joint_positions(), arm.get_joint_torques(), arm.get_temperatures()))
+        record_feedback(arm, samples, t0)
         time.sleep(max(0.0, (len(log) / rate) - (time.monotonic() - t0)))
     arm.move_to(q0, timeout=2.0, cancel=stop.event)
     if len(log) < 10:
@@ -182,8 +203,17 @@ def sine(arm: Arm, a, say, stop) -> dict:
     for name, r in report.items():
         say(f"{name:<16} {math.degrees(r['rms_error']):7.2f}  {math.degrees(r['max_error']):7.2f}  "
             f"{r['lag_s'] * 1000:6.0f}  {r['peak_torque']:7.2f}  {r['temperature_rise']:+11.1f}")
+    feedback = {name: feedback_stats(rows) for name, rows in zip(names, samples)}
+    say("joint            replies      Hz   max_gap_ms  span_deg  vel_sd_dps  torque_sd_Nm")
+    for name, r in feedback.items():
+        if r["samples"] < 2:
+            say(f"{name:<16} {r['samples']:6d}  insufficient feedback")
+        else:
+            say(f"{name:<16} {r['samples']:6d} {r['rate_hz']:7.1f} {r['max_gap_s'] * 1000:12.2f}"
+                f" {math.degrees(r['position_span']):9.3f} {math.degrees(r['velocity_std']):11.3f}"
+                f" {r['torque_std']:13.4f}")
     return {"mode": "sine", "amplitude": amplitude, "period": a.period, "cycles": a.cycles, "samples": len(log),
-            "joints": report, "units": "rad, s, N*m, C"}
+            "joints": report, "feedback": feedback, "units": "rad, rad/s, s, Hz, N*m, C"}
 
 
 AT_SPEED = math.radians(20.0)   # rad/s, the move to --at

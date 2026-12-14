@@ -220,3 +220,44 @@ def test_a_silent_motor_still_faults_after_a_stall():
     arm._tick(0.005)
     assert arm.state is ArmState.FAULT and "feedback timeout" in arm.fault_reason
     arm.disable()
+
+
+def test_preemption_does_not_move_an_old_reply_past_the_request():
+    since = 1.0
+    for received in (None, 0.990):
+        assert Arm._still_awaiting(since, received, 1.065) == since
+        assert Arm._late(since, received, 1.065) == pytest.approx(0.065)
+    for received in (since, 1.001):
+        assert Arm._still_awaiting(since, received, 1.065) == 1.065
+        assert Arm._late(since, received, 1.065) == 0.0
+    assert Arm._late(None, None, 1.065) == 0.0
+
+
+def test_isolated_stall_is_visible_even_when_motion_step_is_capped(monkeypatch):
+    arm, _, _ = enabled_arm(control_rate_hz=100.0)
+    assert arm.status()["max_tick_gap_s"] is None
+    assert arm.status()["max_tick_duration_s"] is None
+    clock = [10.0]
+    steps = []
+
+    def tick(dt, session):
+        steps.append(dt)
+        clock[0] += 0.065 if len(steps) == 1 else 0.001
+
+    def sleep(duration):
+        clock[0] += duration
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sdk.arm, "time", types.SimpleNamespace(perf_counter=lambda: clock[0], sleep=sleep))
+        patch.setattr(arm, "_measure_rate", lambda: None)
+        patch.setattr(arm, "_tick", tick)
+        patch.setattr(arm, "_may_send", lambda session: len(steps) < 3)
+        arm._run_loop(arm._session)
+    assert steps[1] == pytest.approx(sdk.arm.MAX_TICK_PERIODS * 0.01)
+    assert arm.status()["max_tick_gap_s"] == pytest.approx(0.065)
+    assert arm.status()["max_tick_duration_s"] == pytest.approx(0.065)
+    arm.disable()
+    arm.enable(start_loop=False)
+    assert arm.status()["max_tick_gap_s"] is None
+    assert arm.status()["max_tick_duration_s"] is None
+    arm.disable()
