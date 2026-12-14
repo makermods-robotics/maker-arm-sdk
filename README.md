@@ -4,6 +4,8 @@ Python SDK and command-line tool for the Maker Arm: six RobStride joints and a g
 CAN from Linux, macOS or Windows. The [`metal-arm`](https://github.com/makermods-robotics/metal-arm-sdk) SDK drives the Metal Arm with the same
 API and the same commands.
 
+[Maker Arm](https://www.makermods.ai/maker-arm) · [Buy Maker Arm](https://www.makermods.ai/maker-arm-buy) · [SDK docs](docs/) · [MakerMods Lab](https://github.com/makermods-robotics/makermodslab) · [Discord](https://discord.gg/HpXj3ynhhF)
+
 ## Install
 
 ```bash
