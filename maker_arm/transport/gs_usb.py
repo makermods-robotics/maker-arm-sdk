@@ -286,7 +286,9 @@ class GsUsbBackend(CanBackend):
             raise ConnectError(f"{self.port} is not open" + (f" ({self.error})" if self.error else ""))
         ident = (can_id & CAN_EFF_MASK) | CAN_EFF_FLAG if extended else can_id & 0x7FF
         deadline = time.monotonic() + self.io_timeout
-        with self._tx_lock:
+        if not self._tx_lock.acquire(timeout=self.io_timeout):
+            raise TimeoutError(f"{self.port}: timed out waiting for another USB write")
+        try:
             with self._in_flight:
                 while len(self._pending) >= MAX_IN_FLIGHT:
                     left = deadline - time.monotonic()
@@ -296,12 +298,21 @@ class GsUsbBackend(CanBackend):
                             "stopped writing to protect the adapter. Check that the motors are powered and "
                             "the CAN wiring and bitrate are right, then reconnect")
                     self._in_flight.wait(left)
+                if dev is not self._dev:
+                    raise ConnectError(f"{self.port}: adapter closed while waiting to send")
+                # A late echo can still own its ID after the counter wraps.
+                while self._next_echo in self._pending:
+                    self._next_echo = (self._next_echo + 1) % 0x10000
                 echo = self._next_echo
                 self._next_echo = (self._next_echo + 1) % 0x10000
                 self._pending.add(echo)
             packet = _FRAME.pack(echo, ident, len(data), 0, 0, 0, data.ljust(8, b"\x00"))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._forget(echo)
+                raise TimeoutError(f"{self.port}: send deadline expired before USB write")
             try:
-                written = dev.write(EP_OUT, packet, self._ms(max(0.0, deadline - time.monotonic())))
+                written = dev.write(EP_OUT, packet, self._ms(remaining))
             except Exception as e:
                 self._forget(echo)
                 raise TimeoutError(f"{self.port}: USB write failed ({e}); the adapter may need "
@@ -309,6 +320,8 @@ class GsUsbBackend(CanBackend):
             if written != len(packet):
                 self._forget(echo)
                 raise TimeoutError(f"{self.port}: incomplete USB write ({written}/{len(packet)} bytes)")
+        finally:
+            self._tx_lock.release()
 
     def _forget(self, echo: int) -> None:
         with self._in_flight:

@@ -125,6 +125,8 @@ class Arm:
         self._chain: Optional[tuple[tuple, kinematics.Chain]] = None   # (profile key, chain)
         self._tick_count = 0
         self.loop_rate_hz: Optional[float] = None   # measured control-loop rate, None until measured
+        self.max_tick_gap_s: Optional[float] = None
+        self.max_tick_duration_s: Optional[float] = None
         self._rate_window = (0.0, 0)                # (start, tick count at start)
         self._slow_windows = 0
         # Per motor, when the oldest command (status query) still unanswered went out; None: nothing outstanding.
@@ -331,24 +333,25 @@ class Arm:
     def status(self) -> dict:
         """JSON-serialisable snapshot: arm state plus, per joint, the latest feedback (None where
         there is none), its age and any motor fault."""
-        pos, vel, tau = self.get_joint_positions(), self.get_joint_velocities(), self.get_joint_torques()
         joints = {}
         for i, (m, j) in enumerate(zip(self.motors, self.config.joints)):
             fb, st = m.feedback, m.status
             joints[j.label] = {
                 "motor_id": m.motor_id,
-                "position": _finite(pos[i]),
-                "velocity": _finite(vel[i]),
-                "torque": _finite(tau[i]),
+                "position": _finite(self._to_joint(i, fb.position)) if fb else None,
+                "velocity": _finite(fb.velocity * j.direction) if fb else None,
+                "torque": _finite(fb.torque * j.direction) if fb else None,
                 "temperature": _finite(fb.temperature) if fb else None,
                 "temperatures": dict(fb.temperatures) if fb else {},
                 "enabled": fb.enabled if fb else None,
                 "fault": m.fault_latched or (st.text if st is not None and st.has_fault else None),
-                "feedback_age": _finite(m.feedback_age),
+                "feedback_age": time.monotonic() - fb.received_at if fb else None,
             }
         rate = self.loop_rate_hz
         return {"state": self._state.value, "fault_reason": self.fault_reason,
-                "loop_rate_hz": None if rate is None else round(rate, 1), "joints": joints}
+                "loop_rate_hz": None if rate is None else round(rate, 1),
+                "max_tick_gap_s": self.max_tick_gap_s, "max_tick_duration_s": self.max_tick_duration_s,
+                "joints": joints}
 
     # ── gripper (the joint named "gripper") ──
     def _gripper_range(self) -> tuple[int, float, float]:
@@ -573,11 +576,12 @@ class Arm:
         now = time.monotonic()
         # Each motor's next status poll is due from its last status reply, so a slow enable
         # cannot leave a reply older than the status deadline.
-        self._poll_sent = {m.motor_id: now - min(m.status_age, now) for m in self.motors}
+        self._poll_sent = {m.motor_id: m.status_time or 0.0 for m in self.motors}
         # enable()/attach() asked every motor already; the loop's first frames follow at once.
         self._awaiting = [now] * len(self.motors)
         self._awaiting_status = [None] * len(self.motors)
         self.loop_rate_hz = None
+        self.max_tick_gap_s = self.max_tick_duration_s = None
         self._rate_window = (now, self._tick_count)
         self._slow_windows = 0
         self._state = ArmState.ENABLED
@@ -1418,7 +1422,7 @@ class Arm:
                 if i not in self._faulted:
                     self._enter_fault(f"{j.label}: command failed ({e})", i)
                 continue
-            self._awaiting[i] = self._still_awaiting(self._awaiting[i], motor.feedback_age, sent_at)
+            self._awaiting[i] = self._still_awaiting(self._awaiting[i], motor.feedback_time, sent_at)
             if paced:
                 # Old USB-SLCAN firmware has no outbound USB queue and a three-frame CAN RX
                 # FIFO: wait for this reply before commanding the next motor. A timeout does not
@@ -1440,7 +1444,7 @@ class Arm:
                 # still runs out.
                 sent_at = time.monotonic()
                 self._awaiting_status[i] = self._still_awaiting(self._awaiting_status[i],
-                                                                self.motors[i].status_age, sent_at)
+                                                                self.motors[i].status_time, sent_at)
                 try:
                     self.motors[i].poll_status()
                 except Exception as e:
@@ -1449,29 +1453,26 @@ class Arm:
         self._check_health()
 
     @staticmethod
-    def _still_awaiting(since: Optional[float], reply_age: float, sent_at: float) -> float:
-        """When the oldest unanswered request to a motor went out, given one more sent at ``sent_at``: ``since``
-        while no reply has come after it, else ``sent_at``. ``reply_age``: age of the motor's latest reply
-        (feedback_age or status_age)."""
-        if since is None or time.monotonic() - reply_age >= since:
+    def _still_awaiting(since: Optional[float], received: Optional[float], sent_at: float) -> float:
+        # Reconstructing receipt from age and a second clock read can credit a preemption as a reply.
+        if since is None or (received is not None and received >= since):
             return sent_at
         return since
 
     @staticmethod
-    def _late(since: Optional[float], reply_age: float) -> float:
-        """How long the oldest request sent at ``since`` has gone unanswered (0 when answered or none is out).
-        Measured from the request, not from the last reply, so a control loop that could not run for a while
-        (a stalled computer) is not taken for a silent motor."""
-        now = time.monotonic()
-        if since is None or now - reply_age >= since:
+    def _late(since: Optional[float], received: Optional[float], now: float) -> float:
+        """Seconds since the oldest unanswered request, excluding time before it went out."""
+        if since is None or (received is not None and received >= since):
             return 0.0
         return now - since
 
     def _reply_late(self, i: int) -> float:
-        """Seconds the oldest command to motor ``i`` has gone without a reply (outside a session: its feedback age)."""
         m = self.motors[i]
         since = self._awaiting[i]
-        return m.feedback_age if since is None else self._late(since, m.feedback_age)
+        if since is None:
+            return m.feedback_age
+        now = time.monotonic()
+        return self._late(since, m.feedback_time, now)
 
     def _make_gravity(self) -> Optional[gravity.GravityFeedforward]:
         """This session's gravity feed-forward, or None (no URDF or gravity_scale 0). Raises
@@ -1559,13 +1560,17 @@ class Arm:
 
     def _run_loop(self, session: int) -> None:
         dt = 1.0 / self.config.control_rate_hz
-        next_t = last = time.perf_counter()
+        next_t = time.perf_counter()
+        last = None
         while self._may_send(session):
             # Commands advance by the time that really passed since the previous tick (at most a few periods), so
             # a computer that cannot keep the profile's rate still moves the arm at the commanded speed, and the
             # early tick that follows a late one is credited only its shorter interval.
             started = time.perf_counter()
-            elapsed = min(max(0.0, started - last), MAX_TICK_PERIODS * dt)
+            gap = max(0.0, started - (next_t if last is None else last))
+            if last is not None:
+                self.max_tick_gap_s = max(self.max_tick_gap_s or 0.0, gap)
+            elapsed = min(gap, MAX_TICK_PERIODS * dt)
             last = started
             try:
                 self._tick(elapsed, session)
@@ -1574,6 +1579,7 @@ class Arm:
                 # so keep servicing (and reporting) until disable()/estop().
                 if self._state is ArmState.ENABLED or len(self.fault_reasons) < 100:
                     self._enter_fault(f"control loop exception: {e}")
+            self.max_tick_duration_s = max(self.max_tick_duration_s or 0.0, time.perf_counter() - started)
             self._measure_rate()
             next_t += dt
             remain = next_t - time.perf_counter()
@@ -1613,8 +1619,9 @@ class Arm:
                 continue
             reason = None
             fb = m.feedback
-            late = self._late(self._awaiting[i], m.feedback_age)
-            status_late = self._late(self._awaiting_status[i], m.status_age)
+            now = time.monotonic()
+            late = self._late(self._awaiting[i], m.feedback_time, now)
+            status_late = self._late(self._awaiting_status[i], m.status_time, now)
             if late > cfg.feedback_timeout:
                 reason = f"feedback timeout {late:.2f}s -- check bus/power"
             elif m.fault_latched:

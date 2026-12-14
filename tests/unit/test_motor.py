@@ -410,3 +410,25 @@ def test_parse_host_param_reply_needs_the_awaited_index():
     assert p.parse_host_param_reply(p.HOST_CAN_ID, data, p.ParamIndex.CAN_TIMEOUT) is None
     assert p.parse_host_param_reply(0x305, data, p.ParamIndex.RUN_MODE) is None
     assert p.parse_host_param_reply(CanId(p.HOST_CAN_ID, extended=True), data, p.ParamIndex.RUN_MODE) is None
+
+
+def test_feedback_and_status_keep_receipt_time_across_a_decode_pause(monkeypatch):
+    motor, _ = wired(FakeMotor(1))
+    clock = [1.0]
+    parse = p.parse_frame
+
+    def delayed_parse(*args):
+        clock[0] += 0.065
+        return parse(*args)
+
+    monkeypatch.setattr(motor_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(p, "parse_frame", delayed_parse)
+    motor.send_command(0, 0, 1, 0, 0)
+    assert motor.feedback.received_at == motor.feedback_time == 1.0
+    assert motor.feedback_age == pytest.approx(0.065)
+    motor.poll_status()
+    assert motor.status_time == pytest.approx(1.065)
+    assert motor.status_age == pytest.approx(0.065)
+    assert motor.feedback_time == 1.0
+    motor.reset_cache()
+    assert motor.status_time is None and motor.feedback_time is None

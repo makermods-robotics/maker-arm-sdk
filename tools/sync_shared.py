@@ -32,7 +32,7 @@ SHARED = [
     "tests/unit/test_bus.py",
     "tests/unit/test_cameras.py", "tests/unit/test_check_all_motors.py", "tests/unit/test_cli*.py",
     "tests/unit/test_config.py", "tests/unit/test_errors.py", "tests/unit/test_gravity.py",
-    "tests/unit/test_gripper.py", "tests/unit/test_import.py", "tests/unit/test_kinematics.py",
+    "tests/unit/test_gripper.py", "tests/unit/test_gs_usb.py", "tests/unit/test_import.py", "tests/unit/test_kinematics.py",
     "tests/unit/test_layout.py", "tests/unit/test_leaders.py", "tests/unit/test_mapping.py", "tests/unit/test_planner.py", "tests/unit/test_realtime.py",
     "tests/unit/test_rig.py", "tests/unit/test_slcan_codec.py", "tests/unit/test_socketcan_frames.py",
     "tests/unit/test_stall.py", "tests/unit/test_sync_shared.py", "tests/unit/test_teleop.py",

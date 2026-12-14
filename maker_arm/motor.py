@@ -74,6 +74,7 @@ class MotorFeedback:
     warning: bool = False
     mode: int = 0                  # RobStride: 0 reset, 1 calibration, 2 run
     fault_flag: bool = False
+    received_at: float = field(default_factory=time.monotonic, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -107,7 +108,6 @@ class Motor:
         self._host_id = host_id
         self.params = protocol.MOTOR_PARAMS[joint.model]
         self._feedback: Optional[MotorFeedback] = None
-        self._fb_time: Optional[float] = None
         self._feedback_sequence = 0
         self._status: Optional[MotorStatus] = None
         self._status_time: Optional[float] = None
@@ -129,6 +129,7 @@ class Motor:
 
     # -- receive path (invoked by the RX dispatcher) --
     def handle_frame(self, can_id: int, data: bytes) -> None:
+        received_at = time.monotonic()
         msg = protocol.parse_frame(can_id, data, self.params, self._host_id)
         if msg is None or msg.motor_id != self.motor_id:
             return
@@ -138,15 +139,14 @@ class Motor:
                 torque=msg.torque, temperature=msg.temperature,
                 temperatures={"motor": msg.temperature},
                 enabled=(msg.mode == protocol.MODE_RUN) if self.params_supported else None,
-                warning=msg.warning_flag, mode=msg.mode, fault_flag=msg.fault_flag)
-            self._fb_time = time.monotonic()
+                warning=msg.warning_flag, mode=msg.mode, fault_flag=msg.fault_flag, received_at=received_at)
             self._feedback_sequence += 1
             if msg.fault_flag and self._latched is None:
                 self._latched = "feedback fault flag set"
         elif isinstance(msg, protocol.FaultStatus):
             self._status = MotorStatus(msg.motor_id, msg.has_fault, msg.word,
                                        msg.text if msg.has_fault else "")
-            self._status_time = time.monotonic()
+            self._status_time = received_at
             self._status_sequence += 1
             if msg.has_fault and self._latched is None:
                 self._latched = f"fault word 0x{msg.word:08X} ({msg.text})"
@@ -161,8 +161,15 @@ class Motor:
         return self._feedback
 
     @property
+    def feedback_time(self) -> Optional[float]:
+        """Monotonic host time of the last feedback, or None before the first reply."""
+        fb = self._feedback
+        return fb.received_at if fb else None
+
+    @property
     def feedback_age(self) -> float:
-        return math.inf if self._fb_time is None else time.monotonic() - self._fb_time
+        received = self.feedback_time
+        return math.inf if received is None else time.monotonic() - received
 
     @property
     def feedback_sequence(self) -> int:
@@ -172,6 +179,11 @@ class Motor:
     @property
     def status(self) -> Optional[MotorStatus]:
         return self._status
+
+    @property
+    def status_time(self) -> Optional[float]:
+        """Monotonic host time of the last fault-status reply."""
+        return self._status_time
 
     @property
     def status_age(self) -> float:
@@ -190,7 +202,6 @@ class Motor:
 
     def reset_cache(self) -> None:
         self._feedback = None
-        self._fb_time = None
         self._status = None
         self._status_time = None
         self._latched = None
