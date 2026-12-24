@@ -131,6 +131,25 @@ arm = Arm.from_yaml("maker_arm_pro", backend="gs_usb", port="gs_usb:<serial>")
 `--config` and `profile:` take a shipped profile's name or a YAML path; `maker-arm doctor` lists the shipped
 profiles.
 
+## Maker Arm Plus simulation model
+
+The [experimental Plus URDF](maker_arm/urdf/maker_arm_plus/robot.urdf) ships with its visual
+and collision meshes. To locate it in an installed SDK, use
+
+```python
+from importlib.resources import files
+
+model = files("maker_arm").joinpath("urdf", "maker_arm_plus", "robot.urdf")
+```
+
+Load it with a fixed base and Z up. J1–J6 are revolute joints in radians. Set
+`finger_left_joint` from 0 to 0.0500885 m per jaw and enforce the equal travel of
+`finger_right_joint` if your simulator ignores URDF mimic joints.
+
+The fit covers slow, unloaded motion on one arm. Link inertias, tool position, gripper
+forces and contact behavior remain unverified. The joint names and base convention
+differ from the SDK control model. Leave both hardware profiles on their existing URDF.
+
 ## Python
 
 ```python
