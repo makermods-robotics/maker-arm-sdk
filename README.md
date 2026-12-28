@@ -146,6 +146,10 @@ Load it with a fixed base and Z up. J1–J6 are revolute joints in radians. Set
 `finger_left_joint` from 0 to 0.0500885 m per jaw and enforce the equal travel of
 `finger_right_joint` if your simulator ignores URDF mimic joints.
 
+When you replay SDK commands, double `kd` on J2 and J3. In tests at two gain settings, their RS10P motors
+damped motion about twice as strongly as the commanded `kd`. The URDF leaves this out because it depends on the gain.
+Those motors also report less torque than commanded, so do not fit masses to their torque readings.
+
 The fit covers slow, unloaded motion on one arm. Link inertias, tool position, gripper
 forces and contact behavior remain unverified. The joint names and base convention
 differ from the SDK control model. Leave both hardware profiles on their existing URDF.

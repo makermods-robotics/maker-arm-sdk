@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Maker Arm Plus simulation URDF: J1, J4 and J5 friction and damping refitted from ±10° sweeps and combined motion
+  on one arm. Masses, inertias, geometry and the other joints are unchanged.
 - Maker Arm Pro: the `RS10P` motor model (MIT ranges from RobStride's RS10P manual: ±12.57 rad, ±13 rad/s,
   ±42 N·m) and the `maker_arm_pro` profile, the Maker Arm with RS10P on J2/J3. Shipped profiles can be chosen by
   name (`--config maker_arm_pro`, `profile: maker_arm_pro` in the rig file, `Arm.from_yaml("maker_arm_pro", ...)`);
